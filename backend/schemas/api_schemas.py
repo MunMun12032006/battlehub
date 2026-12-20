@@ -60,8 +60,8 @@ class GameCreate(BaseModel):
     @field_validator("points_config")
     @classmethod
     def check_points_config(cls, v):
-        if v is None:
-            return v
+        if not v:                      # None atau {} dianggap tidak ada konfigurasi
+            return None
         placement = v.get("placement")
         if (not isinstance(placement, list) or not placement
                 or not all(isinstance(x, int) and x >= 0 for x in placement)):
@@ -129,6 +129,9 @@ class TournamentDetailOut(TournamentOut):
     game: GameOut
     participants: int
 
+class RegistrationCreate(BaseModel):
+    in_game_id: str | None = Field(default=None, max_length=50)
+
 
 class RegistrationOut(ORMModel):
     id: int
@@ -136,6 +139,7 @@ class RegistrationOut(ORMModel):
     user_id: int
     token: str
     checked_in: bool
+    in_game_id: str | None = None
 
 
 # ---------- matches ----------

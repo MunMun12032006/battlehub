@@ -97,7 +97,7 @@ class TournamentService:
         self.repo.commit()
         return t
 
-    def register(self, tournament_id: int, user_id: int) -> Registration:
+    def register(self, tournament_id: int, user_id: int, in_game_id: str | None = None) -> Registration:
         t = self._get_tournament(tournament_id)
         if t.status != "open":                              # aturan bisnis 2
             raise RegistrationClosedError("Pendaftaran belum dibuka atau sudah ditutup")
@@ -108,7 +108,8 @@ class TournamentService:
         if self.repo.count_registrations(t.id) >= t.max_participants:   # aturan bisnis 3
             raise TournamentFullError("Slot turnamen sudah penuh")
 
-        reg = self.repo.add(Registration(tournament_id=t.id, user_id=user_id))
+        in_game_id = (in_game_id or "").strip() or None
+        reg = self.repo.add(Registration(tournament_id=t.id, user_id=user_id, in_game_id=in_game_id))
         self.repo.commit()
         self.notifier.notify(user_id, f"Pendaftaran ke turnamen '{t.name}' berhasil")
         return reg

@@ -9,14 +9,16 @@ from business_logic.tournament_service import TournamentService
 from models import User
 from presentation.dependencies import (
     get_audit_service, get_auth_service, get_current_user, get_dashboard_service,
-    get_game_service, get_report_generator, get_tournament_service, require_roles,
+    get_game_service, get_report_generator, get_tournament_service, require_roles, get_evaluation_service
 )
 from schemas.api_schemas import (
     AuditLogOut, AuditSummaryOut, BattleRoyaleRoundOut, BattleRoyaleRoundRequest, DashboardOut,
     GameCreate, GameOut, LeaderboardRow, LoginRequest, MatchOut, RegisterRequest,
     RegistrationOut, ReportOut, ResultCreate, ResultOut, StatusChange, TokenResponse,
-    TournamentCreate, TournamentDetailOut, TournamentOut, TournamentUpdate, UserOut,
+    TournamentCreate, TournamentDetailOut, TournamentOut, TournamentUpdate, UserOut, RegistrationCreate
 )
+from ai_evaluator.schemas import EvaluationResult
+from ai_evaluator.service import EvaluationService
 
 router = APIRouter(prefix="/api")
 
@@ -121,9 +123,10 @@ def change_status(tournament_id: int, body: StatusChange, request: Request,
 @router.post("/tournaments/{tournament_id}/register", response_model=RegistrationOut,
              status_code=201, tags=["Tournaments"])
 def register_to_tournament(tournament_id: int, request: Request,
+                           body: RegistrationCreate | None = None,
                            user: User = Depends(get_current_user),
                            svc: TournamentService = Depends(get_tournament_service)):
-    reg = svc.register(tournament_id, user.id)
+    reg = svc.register(tournament_id, user.id, body.in_game_id if body else None)
     _label(request, f"REGISTER_TOURNAMENT tournament={tournament_id}")
     return reg
 
@@ -208,3 +211,24 @@ def audit_history(limit: int = Query(50, ge=1, le=200),
                   user: User = Depends(require_roles("organizer", "admin")),
                   audit: AuditService = Depends(get_audit_service)):
     return audit.history(limit)
+
+
+# ================= AI EVALUATOR =================
+@router.post("/registrations/{registration_id}/evaluate", response_model=EvaluationResult,
+             tags=["AI Evaluator"])
+def evaluate_registration(registration_id: int, request: Request,
+                          user: User = Depends(get_current_user),
+                          svc: EvaluationService = Depends(get_evaluation_service)):
+    result = svc.evaluate_registration(registration_id, user.id)
+    _label(request, f"AI_EVALUATE_REGISTRATION registration={registration_id}")
+    return result
+
+
+@router.post("/matches/{match_id}/evaluate", response_model=EvaluationResult,
+             tags=["AI Evaluator"])
+def evaluate_match_report(match_id: int, request: Request,
+                          user: User = Depends(get_current_user),
+                          svc: EvaluationService = Depends(get_evaluation_service)):
+    result = svc.evaluate_match_report(match_id, user.id)
+    _label(request, f"AI_EVALUATE_MATCH match={match_id}")
+    return result
