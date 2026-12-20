@@ -12,10 +12,13 @@ from ai_evaluator.mock_evaluator import MockAIEvaluator
 from ai_evaluator.simulated import SimulatedFailureEvaluator
 from retry_fallback.event_log import InMemoryEventLogger
 from retry_fallback.policy import RetryPolicy
+from realtime.publisher import InMemoryPublisher, ResilientPublisher
+from retry_fallback.caller import ResilientCaller
+from retry_fallback.errors import TransientServiceError
 
 PASSWORD = "Passw0rdOk"
 
-def build_client(evaluator=None, fallback_evaluator=None):
+def build_client(evaluator=None, fallback_evaluator=None, publisher=None):
     engine = create_engine("sqlite://", connect_args={"check_same_thread": False},
                            poolclass=StaticPool)
 
@@ -30,6 +33,7 @@ def build_client(evaluator=None, fallback_evaluator=None):
         fallback_evaluator=fallback_evaluator,
         retry_policy=RetryPolicy(base_delay=0),          # tes tidak perlu menunggu
         event_logger=InMemoryEventLogger(),              # tes tidak menulis ke file log asli
+        publisher=publisher or InMemoryPublisher()
     )
     return TestClient(app, raise_server_exceptions=False)
 
@@ -385,3 +389,89 @@ def test_api_returns_503_when_service_and_fallback_both_fail():
         assert r.status_code == 503
         assert r.json()["error"]["type"] == "service_unavailable"
         assert "fallback rusak" not in r.text             # detail internal tidak bocor
+
+
+# ---------- chat & real-time ----------
+def chat_setup(c, n_players=2):
+    org = signup(c, "org1", "organizer")
+    t = make_tournament(c, org, make_game(c, org))
+    players = open_with_players(c, org, t, n_players)
+    c.post(f"/api/tournaments/{t['id']}/start", headers=org["headers"])
+    match = c.get(f"/api/tournaments/{t['id']}/matches").json()[0]
+    return org, players, t, match
+
+
+def test_chat_access_and_flow(client):
+    org, players, _, match = chat_setup(client)
+    outsider = signup(client, "outsider")
+    url = f"/api/matches/{match['id']}/chat"
+
+    assert client.get(url).status_code == 401
+    assert client.get(url, headers=outsider["headers"]).status_code == 403
+    assert client.post(url, json={"content": "halo"}, headers=outsider["headers"]).status_code == 403
+
+    r = client.post(url, json={"content": "  siap bertanding  "}, headers=players[0]["headers"])
+    assert r.status_code == 201
+    assert r.json()["content"] == "siap bertanding" and r.json()["sender_username"] == "player1"
+    assert client.post(url, json={"content": "ayo"}, headers=org["headers"]).status_code == 201
+
+    history = client.get(url, headers=players[1]["headers"]).json()
+    assert [m["content"] for m in history] == ["siap bertanding", "ayo"]
+    assert client.get("/api/matches/999/chat", headers=org["headers"]).status_code == 404
+
+
+@pytest.mark.parametrize("content", ["", "   ", "x" * 501])
+def test_chat_rejects_invalid_content(client, content):
+    _, players, _, match = chat_setup(client)
+    r = client.post(f"/api/matches/{match['id']}/chat", json={"content": content},
+                    headers=players[0]["headers"])
+    assert r.status_code == 422
+
+
+def test_chat_rate_limit(client):
+    _, players, _, match = chat_setup(client)
+    url = f"/api/matches/{match['id']}/chat"
+    for i in range(5):
+        assert client.post(url, json={"content": f"pesan {i}"}, headers=players[0]["headers"]).status_code == 201
+    r = client.post(url, json={"content": "pesan ke-6"}, headers=players[0]["headers"])
+    assert r.status_code == 429 and r.json()["error"]["type"] == "rate_limited"
+
+
+def test_chat_closed_after_result_verified(client):
+    org, players, _, match = chat_setup(client)
+    url = f"/api/matches/{match['id']}/chat"
+    client.post(f"/api/matches/{match['id']}/result", json={"score_p1": 3, "score_p2": 1},
+                headers=players[0]["headers"])
+    client.post(f"/api/matches/{match['id']}/verify", headers=org["headers"])
+    assert client.post(url, json={"content": "gg"}, headers=players[0]["headers"]).status_code == 409
+    assert client.get(url, headers=players[0]["headers"]).status_code == 200      # riwayat tetap terbaca
+
+
+def test_realtime_events_are_published(client):
+    org = signup(client, "org1", "organizer")
+    t = make_tournament(client, org, make_game(client, org))
+    players = open_with_players(client, org, t, 2)
+    client.post(f"/api/tournaments/{t['id']}/start", headers=org["headers"])
+
+    events = client.app.state.publisher.events
+    updates = [e for e in events if e["event"] == "tournament_update"]
+    assert {"status_changed", "started"} <= {e["payload"]["reason"] for e in updates}
+    assert all(e["rooms"] == [f"tournament:{t['id']}"] for e in updates)
+
+    notified = {room for e in events if e["event"] == "notification" for room in e["rooms"]}
+    assert {f"user:{p['id']}" for p in players} <= notified
+
+
+class DownPublisher:
+    def publish(self, event, payload, rooms=None):
+        raise TransientServiceError("server real-time mati")
+
+
+def test_api_keeps_working_when_realtime_server_is_down():
+    caller = ResilientCaller("realtime_publisher", InMemoryEventLogger(),
+                             RetryPolicy(max_retries=2, base_delay=0), sleep=lambda s: None)
+    with build_client(publisher=ResilientPublisher(DownPublisher(), caller)) as c:
+        org = signup(c, "org1", "organizer")
+        t = make_tournament(c, org, make_game(c, org))
+        r = c.post(f"/api/tournaments/{t['id']}/status", json={"status": "open"}, headers=org["headers"])
+        assert r.status_code == 200

@@ -54,3 +54,6 @@ class EvaluationOutputError(DomainError):
 
 class ServiceUnavailableError(DomainError):
     """Layanan dan cadangannya tidak tersedia."""
+    
+class RateLimitError(DomainError):
+    """Terlalu banyak permintaan dalam waktu singkat."""
