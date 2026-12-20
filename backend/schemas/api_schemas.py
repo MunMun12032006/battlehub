@@ -230,3 +230,17 @@ class AuditSummaryOut(BaseModel):
     by_status: dict[int, int]
     endpoints_by_status: dict[int, list[str]]
     unique_ips: int
+    
+
+# ---------- chat ----------
+class ChatCreate(BaseModel):
+    content: str = Field(min_length=1, max_length=500)
+
+
+class ChatMessageOut(BaseModel):
+    id: int
+    match_id: int
+    sender_id: int
+    sender_username: str
+    content: str
+    created_at: datetime | None = None

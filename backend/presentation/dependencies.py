@@ -7,9 +7,12 @@ from business_logic.auth_service import AuthService
 from business_logic.dashboard_service import DashboardService
 from business_logic.exceptions import AuthenticationError, PermissionDeniedError
 from business_logic.game_service import GameService
-from business_logic.notifier import ConsoleNotifier, INotifier
+from business_logic.notifier import INotifier
 from business_logic.reports import IReportGenerator, TournamentSummaryReport
 from business_logic.tournament_service import TournamentService
+from business_logic.chat_service import ChatService
+from data_access.chat_repository import ChatRepository
+from realtime.publisher import IEventPublisher, RealtimeNotifier
 from data_access.audit_repository import AuditLogRepository
 from data_access.repository import TournamentRepository
 from data_access.stats_repository import StatsRepository
@@ -31,8 +34,12 @@ def get_db(request: Request):
         db.close()
 
 
-def get_notifier() -> INotifier:
-    return ConsoleNotifier()
+def get_publisher(request: Request) -> IEventPublisher:
+    return request.app.state.publisher
+
+
+def get_notifier(publisher: IEventPublisher = Depends(get_publisher)) -> INotifier:
+    return RealtimeNotifier(publisher)
 
 
 def get_report_generator() -> IReportGenerator:
@@ -85,3 +92,6 @@ def get_evaluation_service(request: Request, db: Session = Depends(get_db)) -> E
     caller = ResilientCaller("ai_evaluator", state.event_logger, state.retry_policy)
     return EvaluationService(state.evaluator, TournamentRepository(db),
                              fallback=state.fallback_evaluator, caller=caller)
+    
+def get_chat_service(db: Session = Depends(get_db)) -> ChatService:
+    return ChatService(TournamentRepository(db), ChatRepository(db))

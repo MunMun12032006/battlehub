@@ -328,3 +328,6 @@ class TournamentService:
             "matches_verified": sum(1 for m in matches if m.status == "verified"),
             "matches_total": len(matches),
         }
+        
+    def get_match(self, match_id: int) -> Match:
+        return self._get_match(match_id)

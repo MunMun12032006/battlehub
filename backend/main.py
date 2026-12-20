@@ -15,6 +15,7 @@ from presentation.handlers import register_exception_handlers
 from presentation.routes import router
 from retry_fallback.event_log import JsonFileLogger, default_log_path
 from retry_fallback.policy import RetryPolicy
+from realtime.factory import build_publisher
 
 logger = logging.getLogger("battlehub")
 
@@ -32,7 +33,7 @@ def _record_audit(app: FastAPI, ip: str, path: str, status_code: int,
 
 
 def create_app(session_factory=SessionLocal, evaluator=None, fallback_evaluator=None,
-               retry_policy=None, event_logger=None) -> FastAPI:
+               retry_policy=None, event_logger=None, publisher=None) -> FastAPI:
     app = FastAPI(title="BattleHub API", version="1.0.0")
     app.state.session_factory = session_factory
     app.state.tracker = MemoryLogTracker()              # struktur data di memori (Materi 1)
@@ -42,6 +43,7 @@ def create_app(session_factory=SessionLocal, evaluator=None, fallback_evaluator=
     app.state.fallback_evaluator = fallback_evaluator or LocalRuleFallbackEvaluator()
     app.state.retry_policy = retry_policy or RetryPolicy()
     app.state.event_logger = event_logger or JsonFileLogger(default_log_path())
+    app.state.publisher = publisher or build_publisher(app.state.event_logger)
 
     origins = [o.strip() for o in os.getenv("CORS_ORIGINS", "http://localhost:3000").split(",")]
     app.add_middleware(CORSMiddleware, allow_origins=origins, allow_credentials=True,
