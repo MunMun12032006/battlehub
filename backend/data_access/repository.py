@@ -81,3 +81,6 @@ class TournamentRepository:
     def find_game_by_name(self, name: str):
         stmt = select(Game).where(func.lower(Game.name) == name.lower())
         return self.db.scalars(stmt).first()
+    
+    def get_registration(self, registration_id: int):
+        return self.db.get(Registration, registration_id)

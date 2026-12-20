@@ -47,3 +47,7 @@ class AuthenticationError(DomainError):
 
 class DuplicateUserError(BusinessRuleError):
     pass
+
+
+class EvaluationOutputError(DomainError):
+    """Output AI Evaluator tidak sesuai skema dan ditolak."""

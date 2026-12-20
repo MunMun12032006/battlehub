@@ -285,3 +285,36 @@ def test_audit_log_records_requests(client):
 def test_swagger_docs_available(client):
     assert client.get("/docs").status_code == 200
     assert "/api/tournaments" in client.get("/openapi.json").json()["paths"]
+
+
+# ---------- AI evaluator ----------
+def test_ai_evaluator_endpoints(client):
+    org = signup(client, "org1", "organizer")
+    t = make_tournament(client, org, make_game(client, org))
+    tid = t["id"]
+    client.post(f"/api/tournaments/{tid}/status", json={"status": "open"}, headers=org["headers"])
+    p1, p2 = signup(client, "player1"), signup(client, "player2")
+
+    r1 = client.post(f"/api/tournaments/{tid}/register", json={"in_game_id": "Player#1234"},
+                     headers=p1["headers"])
+    r2 = client.post(f"/api/tournaments/{tid}/register", headers=p2["headers"])
+    assert r1.status_code == 201 and r1.json()["in_game_id"] == "Player#1234"
+    assert r2.status_code == 201 and r2.json()["in_game_id"] is None
+
+    ok = client.post(f"/api/registrations/{r1.json()['id']}/evaluate", headers=org["headers"])
+    assert ok.status_code == 200
+    assert ok.json()["grade"] == "A" and ok.json()["source"] == "ai"
+    weak = client.post(f"/api/registrations/{r2.json()['id']}/evaluate", headers=org["headers"]).json()
+    assert weak["grade"] == "C"
+
+    assert client.post(f"/api/registrations/{r1.json()['id']}/evaluate", headers=p1["headers"]).status_code == 403
+    assert client.post("/api/registrations/999/evaluate", headers=org["headers"]).status_code == 404
+
+    client.post(f"/api/tournaments/{tid}/start", headers=org["headers"])
+    match = client.get(f"/api/tournaments/{tid}/matches").json()[0]
+    assert client.post(f"/api/matches/{match['id']}/evaluate", headers=org["headers"]).status_code == 409
+
+    client.post(f"/api/matches/{match['id']}/result", headers=p1["headers"], json={
+        "score_p1": 2, "score_p2": 0, "evidence_url": "https://img.example.com/win.png"})
+    ev = client.post(f"/api/matches/{match['id']}/evaluate", headers=org["headers"]).json()
+    assert ev["kind"] == "match_report" and ev["grade"] == "A"

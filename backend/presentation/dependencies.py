@@ -17,6 +17,10 @@ from data_access.user_repository import UserRepository
 from models import User
 from security import decode_access_token
 
+from ai_evaluator.interfaces import IAIEvaluator
+from ai_evaluator.mock_evaluator import MockAIEvaluator
+from ai_evaluator.service import EvaluationService
+
 bearer_scheme = HTTPBearer(auto_error=False)
 
 
@@ -76,3 +80,11 @@ def require_roles(*roles: str):
             raise PermissionDeniedError("Peran kamu tidak memiliki akses ke fitur ini")
         return user
     return checker
+
+def get_ai_evaluator() -> IAIEvaluator:
+    return MockAIEvaluator()        # ganti implementasi cukup di sini
+
+
+def get_evaluation_service(db: Session = Depends(get_db),
+                           evaluator: IAIEvaluator = Depends(get_ai_evaluator)) -> EvaluationService:
+    return EvaluationService(evaluator, TournamentRepository(db))
