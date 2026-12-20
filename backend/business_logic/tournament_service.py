@@ -194,3 +194,136 @@ class TournamentService:
         for pid in (match.player1_id, match.player2_id):
             self.notifier.notify(pid, f"Hasil match #{match.id} telah diverifikasi")
         return match
+    
+    # ---------- query ----------
+    def get_tournament(self, tournament_id: int) -> Tournament:
+        return self._get_tournament(tournament_id)
+
+    def list_tournaments(self):
+        return self.repo.list_tournaments()
+
+    def count_participants(self, tournament_id: int) -> int:
+        return self.repo.count_registrations(tournament_id)
+
+    def list_registrations(self, tournament_id: int):
+        self._get_tournament(tournament_id)
+        return self.repo.list_registrations(tournament_id)
+
+    def list_matches(self, tournament_id: int):
+        self._get_tournament(tournament_id)
+        return self.repo.list_matches(tournament_id)
+
+    # ---------- update / delete ----------
+    def update_tournament(self, tournament_id: int, actor_id: int, changes: dict) -> Tournament:
+        t = self._get_tournament(tournament_id)
+        self._require_organizer(t, actor_id)
+        if t.status not in ("draft", "open"):
+            raise BusinessRuleError("Turnamen yang sudah berjalan tidak bisa diubah")
+
+        if "name" in changes:
+            name = (changes["name"] or "").strip()
+            if len(name) < 3:
+                raise InvalidInputError("Nama turnamen minimal 3 karakter")
+            t.name = name
+        if "max_participants" in changes:
+            new_max = changes["max_participants"]
+            if new_max is None or new_max < max(2, self.repo.count_registrations(t.id)):
+                raise InvalidInputError("Slot tidak boleh kurang dari jumlah peserta terdaftar")
+            t.max_participants = new_max
+        for field in ("description", "rules"):
+            if field in changes:
+                setattr(t, field, changes[field])
+        self.repo.commit()
+        return t
+
+    def delete_tournament(self, tournament_id: int, actor_id: int) -> None:
+        t = self._get_tournament(tournament_id)
+        self._require_organizer(t, actor_id)
+        if t.status != "draft":
+            raise BusinessRuleError("Hanya turnamen berstatus draft yang bisa dihapus")
+        self.repo.delete(t)
+        self.repo.commit()
+
+    # ---------- battle royale ----------
+    def record_battle_royale_round(self, match_id: int, actor_id: int, entries: list[dict]) -> list[dict]:
+        match = self._get_match(match_id)
+        t = self._get_tournament(match.tournament_id)
+        self._require_organizer(t, actor_id)
+        if t.format != "battle_royale_points":
+            raise BusinessRuleError("Endpoint ini hanya untuk format battle_royale_points")
+        if t.status != "ongoing":
+            raise BusinessRuleError("Turnamen belum berjalan")
+        if match.status == "verified":
+            raise ResultAlreadyVerifiedError("Hasil ronde ini sudah tercatat dan tidak bisa diubah")
+
+        registered = {r.user_id for r in self.repo.list_registrations(t.id)}
+        ids = [e["participant_id"] for e in entries]
+        if len(ids) != len(set(ids)) or set(ids) != registered:
+            raise InvalidInputError("Semua peserta terdaftar harus muncul tepat satu kali")
+        placements = [e["placement"] for e in entries]
+        if len(placements) != len(set(placements)):
+            raise InvalidInputError("Placement tidak boleh ada yang sama")
+
+        game = self.repo.get_game(t.game_id)
+        strategy = self.scoring_resolver("battle_royale_points", game)
+        points = strategy.compute_points([
+            ScoreEntry(e["participant_id"], placement=e["placement"], kills=e["kills"])
+            for e in entries])
+
+        standings = sorted(
+            ({"participant_id": e["participant_id"], "placement": e["placement"],
+              "kills": e["kills"], "points": points[e["participant_id"]]} for e in entries),
+            key=lambda row: -row["points"])
+
+        self.repo.add(MatchResult(match_id=match.id, reported_by=actor_id,
+                                  details={"entries": standings},
+                                  verified=True, verified_by=actor_id))
+        match.status = "verified"
+        self.repo.commit()
+        for pid in ids:
+            self.notifier.notify(pid, f"Hasil ronde {match.round_number} turnamen '{t.name}' tersedia")
+        return standings
+
+    # ---------- leaderboard & laporan ----------
+    def leaderboard(self, tournament_id: int) -> list[dict]:
+        t = self._get_tournament(tournament_id)
+        stats: dict[int, dict] = {}
+
+        def row(pid: int) -> dict:
+            return stats.setdefault(pid, {"user_id": pid, "played": 0, "wins": 0, "points": 0})
+
+        for m in self.repo.list_matches(t.id):
+            if m.status != "verified":
+                continue
+            if t.format == "battle_royale_points":
+                result = self.repo.latest_result(m.id)
+                entries = (result.details or {}).get("entries", []) if result else []
+                for e in entries:
+                    r = row(e["participant_id"])
+                    r["played"] += 1
+                    r["points"] += e["points"]
+                    if e["placement"] == 1:
+                        r["wins"] += 1
+            elif m.player1_id and m.player2_id:          # bye tidak dihitung
+                for pid in (m.player1_id, m.player2_id):
+                    row(pid)["played"] += 1
+                winner = row(m.winner_id)
+                winner["wins"] += 1
+                winner["points"] += 1
+
+        rows = sorted(stats.values(), key=lambda r: (-r["points"], -r["wins"], r["played"]))
+        for rank, r in enumerate(rows, start=1):
+            r["rank"] = rank
+            r["username"] = self.repo.get_user(r["user_id"]).username
+        return rows
+
+    def report_data(self, tournament_id: int) -> dict:
+        t = self._get_tournament(tournament_id)
+        matches = self.repo.list_matches(t.id)
+        return {
+            "name": t.name,
+            "status": t.status,
+            "participants": self.repo.count_registrations(t.id),
+            "matches_verified": sum(1 for m in matches if m.status == "verified"),
+            "matches_total": len(matches),
+        }

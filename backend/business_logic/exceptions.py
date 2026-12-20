@@ -40,3 +40,10 @@ class InvalidStatusTransitionError(BusinessRuleError):
 
 class ResultAlreadyVerifiedError(BusinessRuleError):
     pass
+
+class AuthenticationError(DomainError):
+    """Token atau kredensial tidak valid."""
+
+
+class DuplicateUserError(BusinessRuleError):
+    pass

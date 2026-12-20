@@ -68,3 +68,16 @@ class TournamentRepository:
         stmt = select(MatchResult).where(MatchResult.match_id == match_id).order_by(
             MatchResult.id.desc()).limit(1)
         return self.db.scalars(stmt).first()
+    
+    # generic delete
+    def delete(self, obj) -> None:
+        self.db.delete(obj)
+        self.db.flush()
+
+    # games
+    def list_games(self) -> list[Game]:
+        return list(self.db.scalars(select(Game).order_by(Game.name)).all())
+
+    def find_game_by_name(self, name: str):
+        stmt = select(Game).where(func.lower(Game.name) == name.lower())
+        return self.db.scalars(stmt).first()

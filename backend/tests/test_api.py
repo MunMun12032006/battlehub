@@ -1,0 +1,287 @@
+import pytest
+from fastapi.testclient import TestClient
+from sqlalchemy import create_engine, event
+from sqlalchemy.orm import sessionmaker
+from sqlalchemy.pool import StaticPool
+
+import models  # noqa: F401
+from database import Base
+from main import create_app
+
+PASSWORD = "Passw0rdOk"
+
+
+@pytest.fixture
+def client():
+    engine = create_engine("sqlite://", connect_args={"check_same_thread": False},
+                           poolclass=StaticPool)
+
+    @event.listens_for(engine, "connect")
+    def enable_fk(dbapi_conn, _):
+        dbapi_conn.execute("PRAGMA foreign_keys=ON")
+
+    Base.metadata.create_all(engine)
+    app = create_app(sessionmaker(bind=engine, autoflush=False))
+    with TestClient(app, raise_server_exceptions=False) as c:
+        yield c
+
+
+# ---------- helpers ----------
+def signup(client, username, role="player"):
+    email = f"{username}@mail.com"
+    r = client.post("/api/auth/register",
+                    json={"username": username, "email": email, "password": PASSWORD, "role": role})
+    assert r.status_code == 201, r.text
+    token = client.post("/api/auth/login", json={"email": email, "password": PASSWORD}).json()["access_token"]
+    return {"id": r.json()["id"], "headers": {"Authorization": f"Bearer {token}"}}
+
+
+def make_game(client, org, **overrides):
+    body = {"name": "Street Fighter", "participant_type": "individual", "team_size": 1,
+            "scoring_type": "win_loss", "default_best_of": 1}
+    body.update(overrides)
+    r = client.post("/api/games", json=body, headers=org["headers"])
+    assert r.status_code == 201, r.text
+    return r.json()
+
+
+def make_tournament(client, org, game, fmt="single_elimination", name="Cup One", slots=8):
+    r = client.post("/api/tournaments", headers=org["headers"], json={
+        "name": name, "game_id": game["id"], "format": fmt, "max_participants": slots})
+    assert r.status_code == 201, r.text
+    return r.json()
+
+
+def open_with_players(client, org, tournament, n):
+    tid = tournament["id"]
+    r = client.post(f"/api/tournaments/{tid}/status", json={"status": "open"}, headers=org["headers"])
+    assert r.status_code == 200, r.text
+    players = [signup(client, f"player{i}") for i in range(1, n + 1)]
+    for p in players:
+        assert client.post(f"/api/tournaments/{tid}/register", headers=p["headers"]).status_code == 201
+    return players
+
+
+# ---------- auth ----------
+def test_register_returns_201_and_hides_password(client):
+    r = client.post("/api/auth/register",
+                    json={"username": "budi_01", "email": "budi@mail.com", "password": PASSWORD})
+    assert r.status_code == 201
+    assert r.json()["role"] == "player"
+    assert "password" not in r.text
+
+
+def test_register_duplicate_email_409(client):
+    signup(client, "budi")
+    r = client.post("/api/auth/register",
+                    json={"username": "budi2", "email": "budi@mail.com", "password": PASSWORD})
+    assert r.status_code == 409
+
+
+@pytest.mark.parametrize("payload", [
+    {},                                                                                   # field kosong
+    {"username": "ab", "email": "a@mail.com", "password": PASSWORD},                      # terlalu pendek
+    {"username": "budi", "email": "bukan-email", "password": PASSWORD},                   # format salah
+    {"username": "budi", "email": "a@mail.com", "password": "pendek1"},                   # password pendek
+    {"username": "budi", "email": "a@mail.com", "password": "hanyahuruf"},                # tanpa angka
+    {"username": "bu di", "email": "a@mail.com", "password": PASSWORD},                   # karakter ilegal
+    {"username": "budi", "email": "a@mail.com", "password": PASSWORD, "role": "admin"},   # role tidak boleh
+])
+def test_register_invalid_payload_422(client, payload):
+    r = client.post("/api/auth/register", json=payload)
+    assert r.status_code == 422
+    assert PASSWORD not in r.text           # input tidak dikembalikan
+
+
+def test_login_success_and_wrong_password_401(client):
+    signup(client, "budi")
+    assert client.post("/api/auth/login", json={"email": "budi@mail.com", "password": "Salah123"}).status_code == 401
+    assert client.post("/api/auth/login", json={"email": "tidak@ada.com", "password": PASSWORD}).status_code == 401
+
+
+def test_protected_endpoints_require_token(client):
+    assert client.get("/api/auth/me").status_code == 401
+    assert client.post("/api/tournaments", json={}).status_code == 401
+    assert client.get("/api/auth/me", headers={"Authorization": "Bearer rusak"}).status_code == 401
+
+
+def test_me_returns_current_user(client):
+    p = signup(client, "budi")
+    assert client.get("/api/auth/me", headers=p["headers"]).json()["username"] == "budi"
+
+
+# ---------- games & tournaments ----------
+def test_player_cannot_create_game_or_tournament_403(client):
+    player = signup(client, "budi")
+    assert client.post("/api/games", headers=player["headers"], json={
+        "name": "X Game", "participant_type": "individual", "scoring_type": "win_loss"}).status_code == 403
+
+
+def test_create_game_validation_and_duplicate(client):
+    org = signup(client, "org1", "organizer")
+    make_game(client, org)
+    dup = client.post("/api/games", headers=org["headers"], json={
+        "name": "street fighter", "participant_type": "individual", "scoring_type": "win_loss"})
+    assert dup.status_code == 409
+    bad = client.post("/api/games", headers=org["headers"], json={
+        "name": "Game Tim", "participant_type": "team", "team_size": 1, "scoring_type": "win_loss"})
+    assert bad.status_code == 422
+
+
+def test_create_tournament_201_and_invalid_422(client):
+    org = signup(client, "org1", "organizer")
+    game = make_game(client, org)
+    t = make_tournament(client, org, game)
+    assert t["status"] == "draft"
+
+    base = {"name": "Cup Two", "game_id": game["id"], "format": "single_elimination", "max_participants": 8}
+    for override in ({"name": ""}, {"max_participants": 1}, {"max_participants": "abc"},
+                     {"format": "swiss"}, {"game_id": 0}):
+        r = client.post("/api/tournaments", headers=org["headers"], json={**base, **override})
+        assert r.status_code == 422, override
+    unknown_game = client.post("/api/tournaments", headers=org["headers"], json={**base, "game_id": 999})
+    assert unknown_game.status_code == 404
+
+
+def test_list_and_detail_and_not_found(client):
+    org = signup(client, "org1", "organizer")
+    t = make_tournament(client, org, make_game(client, org))
+    assert len(client.get("/api/tournaments").json()) == 1
+    detail = client.get(f"/api/tournaments/{t['id']}").json()
+    assert detail["game"]["name"] == "Street Fighter" and detail["participants"] == 0
+    assert client.get("/api/tournaments/999").status_code == 404
+
+
+def test_patch_and_delete_rules(client):
+    org = signup(client, "org1", "organizer")
+    other = signup(client, "org2", "organizer")
+    t = make_tournament(client, org, make_game(client, org))
+    url = f"/api/tournaments/{t['id']}"
+
+    assert client.patch(url, json={"name": "Nama Baru"}, headers=org["headers"]).json()["name"] == "Nama Baru"
+    assert client.patch(url, json={"name": "ab"}, headers=org["headers"]).status_code == 422
+    assert client.patch(url, json={"name": "Hack"}, headers=other["headers"]).status_code == 403
+    assert client.delete(url, headers=other["headers"]).status_code == 403
+    assert client.delete(url, headers=org["headers"]).status_code == 204
+    assert client.get(url).status_code == 404
+
+    t2 = make_tournament(client, org, make_game(client, org, name="Tekken"), name="Cup Tiga")
+    client.post(f"/api/tournaments/{t2['id']}/status", json={"status": "open"}, headers=org["headers"])
+    assert client.delete(f"/api/tournaments/{t2['id']}", headers=org["headers"]).status_code == 409
+
+
+def test_register_rules(client):
+    org = signup(client, "org1", "organizer")
+    t = make_tournament(client, org, make_game(client, org), slots=2)
+    tid = t["id"]
+    player = signup(client, "player1")
+
+    assert client.post(f"/api/tournaments/{tid}/register", headers=player["headers"]).status_code == 409  # belum open
+    client.post(f"/api/tournaments/{tid}/status", json={"status": "open"}, headers=org["headers"])
+    assert client.post(f"/api/tournaments/{tid}/register", headers=player["headers"]).status_code == 201
+    assert client.post(f"/api/tournaments/{tid}/register", headers=player["headers"]).status_code == 409  # duplikat
+    client.post(f"/api/tournaments/{tid}/register", headers=signup(client, "player2")["headers"])
+    assert client.post(f"/api/tournaments/{tid}/register", headers=signup(client, "player3")["headers"]).status_code == 409  # penuh
+
+
+# ---------- alur lengkap ----------
+def test_full_single_elimination_flow(client):
+    org = signup(client, "org1", "organizer")
+    t = make_tournament(client, org, make_game(client, org))
+    players = open_with_players(client, org, t, 4)
+    tid = t["id"]
+
+    assert client.post(f"/api/tournaments/{tid}/start", headers=org["headers"]).status_code == 200
+    matches = client.get(f"/api/tournaments/{tid}/matches").json()
+    assert len(matches) == 3
+    m1 = matches[0]
+    assert m1["player1_id"] == players[0]["id"]
+
+    # skor seri ditolak, peserta lain tidak boleh lapor
+    assert client.post(f"/api/matches/{m1['id']}/result", json={"score_p1": 2, "score_p2": 2},
+                       headers=players[0]["headers"]).status_code == 422
+    assert client.post(f"/api/matches/{m1['id']}/result", json={"score_p1": 3, "score_p2": 1},
+                       headers=players[3]["headers"]).status_code == 403
+
+    r = client.post(f"/api/matches/{m1['id']}/result", json={"score_p1": 3, "score_p2": 1},
+                    headers=players[0]["headers"])
+    assert r.status_code == 201 and r.json()["verified"] is False
+
+    assert client.post(f"/api/matches/{m1['id']}/verify", headers=players[0]["headers"]).status_code == 403
+    verified = client.post(f"/api/matches/{m1['id']}/verify", headers=org["headers"])
+    assert verified.status_code == 200 and verified.json()["winner_id"] == players[0]["id"]
+
+    # hasil terverifikasi tidak bisa diubah lagi
+    assert client.post(f"/api/matches/{m1['id']}/result", json={"score_p1": 0, "score_p2": 5},
+                       headers=players[0]["headers"]).status_code == 409
+
+    final = [m for m in client.get(f"/api/tournaments/{tid}/matches").json() if m["round_number"] == 2][0]
+    assert final["player1_id"] == players[0]["id"]
+
+    board = client.get(f"/api/tournaments/{tid}/leaderboard").json()
+    assert board[0]["user_id"] == players[0]["id"] and board[0]["wins"] == 1 and board[0]["rank"] == 1
+
+    report = client.get(f"/api/tournaments/{tid}/report").json()["report"]
+    assert "Cup One" in report and "1/3" in report
+
+    dash = client.get("/api/dashboard", headers=org["headers"]).json()
+    assert dash["tournaments"] == 1 and dash["registrations"] == 4
+
+
+def test_battle_royale_flow(client):
+    org = signup(client, "org1", "organizer")
+    game = make_game(client, org, name="Free Fire", scoring_type="battle_royale_points",
+                     points_config={"placement": [12, 9, 8, 7], "per_kill": 1})
+    t = make_tournament(client, org, game, fmt="battle_royale_points", name="BR Cup")
+    players = open_with_players(client, org, t, 4)
+    tid = t["id"]
+    client.post(f"/api/tournaments/{tid}/start", headers=org["headers"])
+
+    matches = client.get(f"/api/tournaments/{tid}/matches").json()
+    assert len(matches) == 3
+    url = f"/api/matches/{matches[0]['id']}/placements"
+    ids = [p["id"] for p in players]
+
+    def entries(order):
+        return [{"participant_id": pid, "placement": pl, "kills": k} for pid, pl, k in order]
+
+    full = entries([(ids[0], 1, 2), (ids[1], 2, 0), (ids[2], 3, 1), (ids[3], 4, 5)])
+
+    assert client.post(url, json={"entries": full}, headers=players[0]["headers"]).status_code == 403
+    assert client.post(url, json={"entries": full[:3]}, headers=org["headers"]).status_code == 422   # peserta kurang
+    dup_place = entries([(ids[0], 1, 0), (ids[1], 1, 0), (ids[2], 3, 0), (ids[3], 4, 0)])
+    assert client.post(url, json={"entries": dup_place}, headers=org["headers"]).status_code == 422
+
+    r = client.post(url, json={"entries": full}, headers=org["headers"])
+    assert r.status_code == 200
+    standings = r.json()["standings"]
+    assert standings[0]["participant_id"] == ids[0] and standings[0]["points"] == 14
+    assert standings[1]["participant_id"] == ids[3] and standings[1]["points"] == 12
+
+    assert client.post(url, json={"entries": full}, headers=org["headers"]).status_code == 409    # sudah tercatat
+
+    board = client.get(f"/api/tournaments/{tid}/leaderboard").json()
+    assert board[0]["user_id"] == ids[0] and board[0]["points"] == 14 and board[0]["wins"] == 1
+
+
+# ---------- audit & dokumentasi ----------
+def test_audit_log_records_requests(client):
+    org = signup(client, "org1", "organizer")
+    player = signup(client, "player1")
+    client.get("/api/tournaments/999")                      # 404
+
+    assert client.get("/api/audit/summary", headers=player["headers"]).status_code == 403
+
+    data = client.get("/api/audit/summary", headers=org["headers"]).json()
+    assert data["total_requests"] >= 5
+    assert data["by_status"]["404"] == 1
+    assert data["unique_ips"] >= 1
+
+    history = client.get("/api/audit/history", headers=org["headers"]).json()
+    assert any("REGISTER_USER" in (h["action"] or "") for h in history)
+    assert any(h["status_code"] == 404 for h in history)
+
+
+def test_swagger_docs_available(client):
+    assert client.get("/docs").status_code == 200
+    assert "/api/tournaments" in client.get("/openapi.json").json()["paths"]

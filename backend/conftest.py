@@ -1,0 +1,5 @@
+import os
+
+# Tes tidak boleh menyentuh database asli dan tidak butuh .env
+os.environ.setdefault("DATABASE_URL", "sqlite://")
+os.environ.setdefault("JWT_SECRET", "test-secret-not-for-production")
