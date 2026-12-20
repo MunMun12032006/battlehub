@@ -51,3 +51,6 @@ class DuplicateUserError(BusinessRuleError):
 
 class EvaluationOutputError(DomainError):
     """Output AI Evaluator tidak sesuai skema dan ditolak."""
+
+class ServiceUnavailableError(DomainError):
+    """Layanan dan cadangannya tidak tersedia."""

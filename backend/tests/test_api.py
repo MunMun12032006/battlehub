@@ -7,12 +7,15 @@ from sqlalchemy.pool import StaticPool
 import models  # noqa: F401
 from database import Base
 from main import create_app
+from ai_evaluator.interfaces import IAIEvaluator
+from ai_evaluator.mock_evaluator import MockAIEvaluator
+from ai_evaluator.simulated import SimulatedFailureEvaluator
+from retry_fallback.event_log import InMemoryEventLogger
+from retry_fallback.policy import RetryPolicy
 
 PASSWORD = "Passw0rdOk"
 
-
-@pytest.fixture
-def client():
+def build_client(evaluator=None, fallback_evaluator=None):
     engine = create_engine("sqlite://", connect_args={"check_same_thread": False},
                            poolclass=StaticPool)
 
@@ -21,10 +24,20 @@ def client():
         dbapi_conn.execute("PRAGMA foreign_keys=ON")
 
     Base.metadata.create_all(engine)
-    app = create_app(sessionmaker(bind=engine, autoflush=False))
-    with TestClient(app, raise_server_exceptions=False) as c:
-        yield c
+    app = create_app(
+        sessionmaker(bind=engine, autoflush=False),
+        evaluator=evaluator or MockAIEvaluator(),
+        fallback_evaluator=fallback_evaluator,
+        retry_policy=RetryPolicy(base_delay=0),          # tes tidak perlu menunggu
+        event_logger=InMemoryEventLogger(),              # tes tidak menulis ke file log asli
+    )
+    return TestClient(app, raise_server_exceptions=False)
 
+
+@pytest.fixture
+def client():
+    with build_client() as c:
+        yield c
 
 # ---------- helpers ----------
 def signup(client, username, role="player"):
@@ -318,3 +331,57 @@ def test_ai_evaluator_endpoints(client):
         "score_p1": 2, "score_p2": 0, "evidence_url": "https://img.example.com/win.png"})
     ev = client.post(f"/api/matches/{match['id']}/evaluate", headers=org["headers"]).json()
     assert ev["kind"] == "match_report" and ev["grade"] == "A"
+
+
+# ---------- retry & fallback ----------
+class BrokenFallback(IAIEvaluator):
+    def evaluate(self, request):
+        raise RuntimeError("fallback rusak")
+
+
+def registered_player(c):
+    org = signup(c, "org1", "organizer")
+    t = make_tournament(c, org, make_game(c, org))
+    tid = t["id"]
+    c.post(f"/api/tournaments/{tid}/status", json={"status": "open"}, headers=org["headers"])
+    player = signup(c, "player1")
+    reg = c.post(f"/api/tournaments/{tid}/register", json={"in_game_id": "Player#1234"},
+                 headers=player["headers"]).json()
+    return org, reg
+
+
+def test_api_flaky_evaluator_recovers_with_retry():
+    flaky = SimulatedFailureEvaluator(MockAIEvaluator(), fail_times=2)
+    with build_client(evaluator=flaky) as c:
+        org, reg = registered_player(c)
+        r = c.post(f"/api/registrations/{reg['id']}/evaluate", headers=org["headers"])
+        assert r.status_code == 200
+        body = r.json()
+        assert body["source"] == "ai" and body["attempts"] == 3 and body["grade"] == "A"
+        records = c.app.state.event_logger.records
+        statuses = [x["status"] for x in records if x["service"] == "ai_evaluator"]
+        assert statuses == ["failed", "failed", "success"]
+
+
+def test_api_down_evaluator_uses_marked_fallback():
+    down = SimulatedFailureEvaluator(MockAIEvaluator(), always_fail=True)
+    with build_client(evaluator=down) as c:
+        org, reg = registered_player(c)
+        r = c.post(f"/api/registrations/{reg['id']}/evaluate", headers=org["headers"])
+        assert r.status_code == 200                       # aplikasi tetap berjalan
+        body = r.json()
+        assert body["source"] == "fallback" and body["attempts"] == 4
+        assert body["grade"] == "B" and "Fallback lokal" in body["notes"]
+        records = c.app.state.event_logger.records
+        assert records[-1]["fallback_activated"] is True
+        assert sum(1 for x in records if x["status"] == "failed") == 4
+
+
+def test_api_returns_503_when_service_and_fallback_both_fail():
+    down = SimulatedFailureEvaluator(MockAIEvaluator(), always_fail=True)
+    with build_client(evaluator=down, fallback_evaluator=BrokenFallback()) as c:
+        org, reg = registered_player(c)
+        r = c.post(f"/api/registrations/{reg['id']}/evaluate", headers=org["headers"])
+        assert r.status_code == 503
+        assert r.json()["error"]["type"] == "service_unavailable"
+        assert "fallback rusak" not in r.text             # detail internal tidak bocor

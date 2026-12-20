@@ -17,9 +17,8 @@ from data_access.user_repository import UserRepository
 from models import User
 from security import decode_access_token
 
-from ai_evaluator.interfaces import IAIEvaluator
-from ai_evaluator.mock_evaluator import MockAIEvaluator
 from ai_evaluator.service import EvaluationService
+from retry_fallback.caller import ResilientCaller
 
 bearer_scheme = HTTPBearer(auto_error=False)
 
@@ -81,10 +80,8 @@ def require_roles(*roles: str):
         return user
     return checker
 
-def get_ai_evaluator() -> IAIEvaluator:
-    return MockAIEvaluator()        # ganti implementasi cukup di sini
-
-
-def get_evaluation_service(db: Session = Depends(get_db),
-                           evaluator: IAIEvaluator = Depends(get_ai_evaluator)) -> EvaluationService:
-    return EvaluationService(evaluator, TournamentRepository(db))
+def get_evaluation_service(request: Request, db: Session = Depends(get_db)) -> EvaluationService:
+    state = request.app.state
+    caller = ResilientCaller("ai_evaluator", state.event_logger, state.retry_policy)
+    return EvaluationService(state.evaluator, TournamentRepository(db),
+                             fallback=state.fallback_evaluator, caller=caller)
