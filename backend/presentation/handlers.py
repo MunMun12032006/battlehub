@@ -6,7 +6,7 @@ from fastapi.responses import JSONResponse
 
 from business_logic.exceptions import (
     AuthenticationError, BusinessRuleError, DomainError, InvalidInputError,
-    NotFoundError, PermissionDeniedError, EvaluationOutputError
+    NotFoundError, PermissionDeniedError, EvaluationOutputError, ServiceUnavailableError
 )
 
 logger = logging.getLogger("battlehub")
@@ -19,6 +19,7 @@ _MAPPING = [
     (InvalidInputError, 422, "validation_error"),
     (BusinessRuleError, 409, "business_rule_violation"),
     (EvaluationOutputError, 502, "evaluator_error"),
+    (ServiceUnavailableError, 503, "service_unavailable"),
     (DomainError, 400, "domain_error"),
 ]
 

@@ -14,3 +14,4 @@ class EvaluationResult(GradingSummary):
     kind: Literal["registration", "match_report"]
     subject_id: int
     source: Literal["ai", "fallback"] = "ai"   # "fallback" dipakai di Materi 8
+    attempts: int = Field(default=1, ge=1)
